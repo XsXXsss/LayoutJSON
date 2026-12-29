@@ -1,0 +1,13 @@
+processes/
+output/
+*.oa
+*.oa.*
+*.log
+*.json
+*.cdslck*
+*.cxt
+*.cdsinit
+*.gds
+*.oas
+*.zip
+.env
