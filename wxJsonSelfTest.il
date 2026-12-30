@@ -25,5 +25,14 @@ procedure(wxJsonSelfTest()
     contract = wxOjDeviceSummary(wxOjParse(instring("{\"terminals\":[\"G\"],\"parameters\":{\"fingers\":1}}")))
     when(contract["parameters"] || strlen(contract["nativeSha256"]) != 64
       error("JSON smoke test: compact technology metadata\n"))
+    unless(wxOjTechFile("processes" "DemoTech") == "processes/DemoTech.json" &&
+        wxOjTechFile("other.json" "DemoTech") == "other.json"
+      error("JSON smoke test: process file selection\n"))
+    when(errset(wxOjTechFile("processes" "../bad") nil)
+      error("JSON smoke test: unsafe technology name accepted\n"))
+    unless(equal(wxOjCatalogLibraries("DemoTech" '("DemoTech" "DemoTech")) '("DemoTech"))
+      error("JSON smoke test: duplicate library handling\n"))
+    when(errset(wxOjNextLayoutFile('("Demo" "../escape" "layout") ".") nil)
+      error("JSON smoke test: unsafe output name accepted\n"))
     printf("LayoutJSON: smoke tests passed; no design database modified.\n")
     t))

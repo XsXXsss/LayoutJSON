@@ -1362,17 +1362,22 @@ procedure(wxOjNormalize(doc)
           cell[field] = wxOjArray(wxOjSortRecords(wxOjItems(cell[field]))))))
     doc))
 
-procedure(wxOjCapture(key catalog)
+procedure(wxOjCollectLayout(key libraries)
   let((state profile doc)
     state = wxOjNewState()
-    wxOjExport(key wxOjItems(catalog["deviceLibraries"]) state)
+    wxOjExport(key libraries state)
     profile = state["profile"]
     unless(state["complete"] && state["top"] error("JSON: incomplete OA capture\n"))
-    wxOjCheckProfile(profile catalog)
     doc = wxOjFields('("format" "library" "top" "technology" "dbuPerMicron" "technologySha256" "cells")
       list("oa-layout/1" state["library"] state["top"] profile["technology"] profile["dbuPerMicron"]
         wxOjSha256(wxOjText(profile)) state["cells"]))
     state["document"] = wxOjNormalize(doc)
+    state))
+
+procedure(wxOjCapture(key catalog)
+  let((state)
+    state = wxOjCollectLayout(key wxOjItems(catalog["deviceLibraries"]))
+    wxOjCheckProfile(state["profile"] catalog)
     state))
 
 procedure(wxOjTechFile(techDir techName)
@@ -1390,12 +1395,26 @@ procedure(wxOjTechRead(techDir techName)
       error("JSON: wrong process file %s\n" file))
     catalog))
 
-procedure(wxJsonCatalog(library deviceLibraries techDir)
-  let((techName file state profile device)
-    techName = techGetTechFile(ddGetObj(library))~>libName
-    file = wxOjTechFile(techDir techName)
-    when(isFile(file) error("JSON: existing process file %s; choose a new directory\n" file))
-    unless(member(techName deviceLibraries) deviceLibraries = cons(techName deviceLibraries))
+procedure(wxOjTechName(library)
+  let((lib tech)
+    lib = ddGetObj(wxOjSafeName(library))
+    unless(lib error("JSON: unknown library %L\n" library))
+    tech = techGetTechFile(lib)~>libName
+    unless(tech error("JSON: no technology attached to %s\n" library))
+    tech))
+
+procedure(wxOjCatalogLibraries(techName libraries)
+  let((result)
+    result = list(techName)
+    foreach(lib libraries
+      unless(member(lib result)
+        unless(wxOjTechName(lib) == techName
+          error("JSON: PDK library %s is not attached to %s\n" lib techName))
+        result = cons(lib result)))
+    sort(result 'alphalessp)))
+
+procedure(wxOjCatalogData(library deviceLibraries)
+  let((state profile device)
     state = wxOjNewState()
     wxOjCatalog(library deviceLibraries state)
     unless(state["complete"] error("JSON: incomplete PDK export\n"))
@@ -1405,19 +1424,136 @@ procedure(wxJsonCatalog(library deviceLibraries techDir)
       profile["devices"][alias] = wxOjDeviceSummary(device))
     profile["format"] = "oa-tech/2"
     profile["deviceLibraries"] = deviceLibraries
+    profile))
+
+procedure(wxOjDirectory(path write)
+  let((parent)
+    unless(isDir(path)
+      when(isFile(path) error("JSON: not a directory: %s\n" path))
+      parent = wxOjParent(path)
+      when(parent == path error("JSON: cannot resolve directory: %s\n" path))
+      wxOjDirectory(parent write)
+      when(write
+        unless(createDir(path) || isDir(path)
+          error("JSON: cannot create directory: %s\n" path))))
+    when(isDir(path) && !isWritable(path)
+      error("JSON: directory is not writable: %s\n" path))
+    path))
+
+procedure(wxOjNewFile(file)
+  let((path)
+    path = simplifyFilename(wxOjSafeName(file))
+    unless(pcreMatchp("[.]json$" path) && !isFile(path) && !isDir(path)
+      error("JSON: expected a new .json file: %s\n" path))
+    wxOjDirectory(wxOjParent(path) nil)
+    path))
+
+procedure(wxOjSaveCatalog(file profile)
+  let((unavailable)
+    unavailable = wxOjKeys(profile["unavailable"])
+    wxOjDirectory(wxOjParent(file) t)
     wxOjSave(file profile)
     printf("JSON: %d layers, %d devices, %d vias, unavailable: %L\n"
       length(profile["layers"]) length(profile["devices"]) length(profile["vias"])
-      wxOjKeys(profile["unavailable"]))
+      unavailable)
+    when(unavailable
+      warn("JSON: %d unavailable masters in %s. Review the unavailable section.\n"
+        length(unavailable) file))
     file))
 
-procedure(wxJsonExport(library cell view file techDir)
-  let((catalog state)
-    catalog = wxOjTechRead(techDir techGetTechFile(ddGetObj(library))~>libName)
-    state = wxOjCapture(list(library cell view) catalog)
-    wxOjSave(file state["document"])
-    printf("JSON: exported %d cells from %s/%s/%s\n" length(state["cells"]) library cell view)
+procedure(wxJsonCatalog(library deviceLibraries techDir)
+  let((tech file libraries)
+    tech = wxOjTechName(library)
+    file = wxOjNewFile(wxOjTechFile(wxOjSafeName(techDir) tech))
+    libraries = wxOjCatalogLibraries(tech deviceLibraries)
+    wxOjSaveCatalog(file wxOjCatalogData(library libraries))))
+
+procedure(wxJsonGenerateTech(library)
+  let((cv)
+    unless(library
+      cv = wxOjActiveLayout()
+      unless(cv error("JSON: focus a layout or specify a library name\n"))
+      library = cv~>libName)
+    wxJsonCatalog(library nil wxOjUiTechDir)))
+
+procedure(wxOjNextLayoutFile(key directory)
+  let((stem file serial)
+    wxOjMasterId(key car(key))
+    stem = strcat(simplifyFilename(wxOjSafeName(directory)) "/" buildString(key "_"))
+    file = strcat(stem ".json")
+    serial = 1
+    while(isFile(file) || isDir(file)
+      serial = serial + 1
+      file = sprintf(nil "%s_%d.json" stem serial))
     file))
+
+procedure(wxOjGenerate(key file techDir extra write)
+  let((tech process newProcess libraries catalog state used summary)
+    wxOjMasterId(key car(key))
+    tech = wxOjTechName(car(key))
+    file = wxOjNewFile(file)
+    process = simplifyFilename(wxOjTechFile(wxOjSafeName(techDir) tech))
+    when(process == file error("JSON: layout and process files must be distinct\n"))
+    newProcess = !isFile(process)
+    if(newProcess
+      then
+        wxOjNewFile(process)
+        when(strncmp(file strcat(process "/") strlen(process)+1) == 0 ||
+            strncmp(process strcat(file "/") strlen(file)+1) == 0
+          error("JSON: output files cannot also be parent directories\n"))
+        libraries = wxOjCatalogLibraries(tech extra)
+      else
+        catalog = wxOjTechRead(process tech)
+        libraries = wxOjItems(catalog["deviceLibraries"])
+        foreach(lib extra
+          unless(member(lib libraries)
+            error("JSON: %s not in %s. Generate a fresh process file including this library.\n"
+              lib process))))
+    when(member(car(key) libraries) || car(key) == tech
+      error("JSON: design library cannot be a PDK library: %s\n" car(key)))
+    state = wxOjCollectLayout(key libraries)
+    used = state["profile"]
+    when(newProcess
+      catalog = wxOjCatalogData(car(key) libraries)
+      foreach(group '("layers" "vias" "devices")
+        foreach(alias wxOjKeys(used[group])
+          unless(catalog[group][alias]
+            catalog[group][alias] = if(group == "devices"
+              wxOjDeviceSummary(used[group][alias]) used[group][alias])))))
+    wxOjCheckProfile(used catalog)
+    when(write
+      when(newProcess wxOjSaveCatalog(process catalog))
+      wxOjDirectory(wxOjParent(file) t)
+      wxOjSave(file state["document"]))
+    summary = sprintf(nil "%s %d cells | %s: %s | %s"
+      if(write "Exported" "Checked") length(state["cells"]) tech
+      if(newProcess if(write "created process" "will create process") "verified process") file)
+    when(catalog["unavailable"]
+      summary = strcat(summary sprintf(nil "\nUnavailable masters: %d (not used by this design)"
+        length(catalog["unavailable"]))))
+    unless(write summary = strcat(summary "\nNo files written."))
+    list(file process summary)))
+
+procedure(wxJsonExport(library cell view file techDir)
+  let((result)
+    result = wxOjGenerate(list(library cell view) file techDir nil t)
+    printf("JSON: %s\n" caddr(result))
+    car(result)))
+
+procedure(wxJsonGenerateFor(library cell view root extraLibraries)
+  let((key result)
+    key = list(library cell view)
+    root = simplifyFilename(wxOjSafeName(root))
+    result = wxOjGenerate(key wxOjNextLayoutFile(key strcat(root "/output"))
+      strcat(root "/processes") extraLibraries t)
+    printf("JSON: %s\n" caddr(result))
+    list(car(result) cadr(result))))
+
+procedure(wxJsonGenerate()
+  let((cv)
+    cv = wxOjActiveLayout()
+    unless(cv error("JSON: focus one layout or use wxJsonGenerateFor.\n"))
+    wxJsonGenerateFor(cv~>libName cv~>cellName cv~>viewName wxOjUiRoot nil)))
 
 procedure(wxOjAlias(ref)
   when(strncmp(wxOjSafeName(ref) "pdk:" 4) == 0
@@ -2213,8 +2349,8 @@ procedure(wxOjFillCurrent(form)
     if(form->direction->value == "Export"
       then
         wxOjPanelKey(form key)
-        dir = if(isDir(strcat(wxOjUiRoot "/output")) strcat(wxOjUiRoot "/output") getWorkingDir())
-        file = strcat(dir "/" car(key) "_" cadr(key) "_" caddr(key) ".json")
+        dir = strcat(wxOjUiRoot "/output")
+        file = wxOjNextLayoutFile(key dir)
         form->layoutFile->value = file
         form->sourceName->value = buildString(key " / ")
       else
@@ -2299,21 +2435,14 @@ procedure(wxOjExecutePanel(form action)
         file = nth(3 args) techFile = nth(4 args)
         key = list(library cell view)
         tech = techGetTechFile(ddGetObj(library))~>libName
-        catalog = wxOjTechRead(techFile tech)
         if(nth(5 args) == "Export"
           then
-            when(isFile(file) error("Layout file exists. Choose a new output file.\n"))
-            unless(isDir(wxOjParent(file)) && isWritable(wxOjParent(file))
-              error("The layout output directory is not writable.\n"))
-            result = wxOjCapture(key catalog)
+            libraries = parseString(form->deviceLibs->value " ,")
+            result = wxOjGenerate(key file techFile libraries action != "check")
             form->sourceName->value = buildString(key " / ")
-            if(action == "check"
-              then wxOjPanelMessage(form sprintf(nil "Ready to export: %d cells. No files written."
-                length(result["cells"])))
-              else
-                wxOjSave(file result["document"])
-                wxOjPanelMessage(form sprintf(nil "Exported %d cells to %s" length(result["cells"]) file)))
+            wxOjPanelMessage(form caddr(result))
           else
+            catalog = wxOjTechRead(techFile tech)
             doc = wxOjLoadDoc(file)
             update = nth(6 args) == "Update"
             targets = wxOjDestination(doc library cell view)
